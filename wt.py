@@ -17,6 +17,8 @@ Installation:
     3. Optionally symlink: ln -s /path/to/wt.py /usr/local/bin/wt
 """
 
+__version__ = "1.0.0"
+
 import argparse
 import os
 import re
@@ -70,19 +72,17 @@ def print_info(message: str):
     print(f"{Icons.ARROW} {message}")
 
 
-def run_command(cmd: list, capture_output: bool = False, check: bool = True, quiet: bool = False) -> subprocess.CompletedProcess:
-    """Run a shell command."""
+def run_command(cmd: list, capture_output: bool = False, check: bool = True, quiet: bool = False) -> Optional[subprocess.CompletedProcess]:
+    """Run a shell command. Returns None if quiet=True and command fails."""
     try:
-        if quiet:
-            return subprocess.run(cmd, capture_output=True, text=True, check=check)
-        elif capture_output:
+        if quiet or capture_output:
             return subprocess.run(cmd, capture_output=True, text=True, check=check)
         else:
             return subprocess.run(cmd, check=check)
-    except subprocess.CalledProcessError as e:
+    except subprocess.CalledProcessError:
         if not quiet:
             raise
-        return e
+        return None
 
 
 def get_git_root() -> Optional[Path]:
@@ -108,8 +108,15 @@ def get_project_name(git_root: Path) -> str:
 
 
 def make_db_name(folder_name: str) -> str:
-    """Convert folder name to database name."""
-    return folder_name.replace('-', '_').lower()
+    """Convert folder name to valid database name."""
+    # Replace common separators with underscores
+    name = folder_name.replace('-', '_').replace('.', '_').replace(' ', '_')
+    # Remove any characters that aren't alphanumeric or underscore
+    name = re.sub(r'[^a-zA-Z0-9_]', '', name)
+    # Ensure it doesn't start with a number
+    if name and name[0].isdigit():
+        name = '_' + name
+    return name.lower()
 
 
 def get_db_driver(env_path: Path) -> str:
@@ -180,7 +187,7 @@ def copy_database(source_db_name: str, target_db_name: str, db_driver: str, sour
             )
 
             if dump_result.stdout.strip():
-                import_process = subprocess.run(
+                subprocess.run(
                     ['mysql', '-u', 'root', target_db_name],
                     input=dump_result.stdout, text=True, check=True
                 )
@@ -273,7 +280,7 @@ class WorktreeManager:
         self.project_name = get_project_name(self.git_root)
         self.parent_dir = self.git_root.parent
 
-    def cmd_add(self, branch: str, folder_name: Optional[str] = None, create_branch: bool = False, setup_db: bool = False):
+    def cmd_add(self, branch: str, folder_name: Optional[str] = None, create_branch: bool = False, setup_db: bool = False, generate_key: bool = False):
         """Create a new worktree."""
         if not is_laravel_project(self.git_root):
             print_warning("This doesn't appear to be a Laravel project (no artisan file)")
@@ -356,16 +363,14 @@ class WorktreeManager:
             except Exception:
                 print_warning("NPM install failed - you may need to run it manually")
 
-        # Generate app key if needed
-        if env_dest.exists():
-            env_content = env_dest.read_text()
-            if 'APP_KEY=$' in env_content or 'APP_KEY=""' in env_content or 'APP_KEY=\n' in env_content:
-                print_step("Generating application key...")
-                try:
-                    run_command(['php', 'artisan', 'key:generate', '--quiet'], quiet=True)
-                    print_success("Application key generated")
-                except Exception:
-                    print_warning("Could not generate app key")
+        # Generate app key if requested
+        if generate_key and env_dest.exists():
+            print_step("Generating application key...")
+            try:
+                run_command(['php', 'artisan', 'key:generate', '--quiet'], quiet=True)
+                print_success("Application key generated")
+            except Exception:
+                print_warning("Could not generate app key")
 
         # Detect database driver
         db_driver = get_db_driver(env_dest)
@@ -487,12 +492,13 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  wt add feature/payments              Create worktree (no database)
+  wt add feature/payments              Create worktree
   wt add --db feature/payments         Create worktree with database copy
+  wt add --key feature/payments        Create worktree with new APP_KEY
   wt add -b --db hotfix/urgent         Create new branch + copy database
-  wt remove vec-portal-payments        Remove worktree only
-  wt remove --db vec-portal-payments   Remove worktree + drop database
-  wt open vec-portal-payments          Open in PHPStorm
+  wt remove project-payments           Remove worktree only
+  wt remove --db project-payments      Remove worktree + drop database
+  wt open project-payments             Open in PHPStorm
 
 Notes:
   - Run from within a Laravel project directory
@@ -501,6 +507,7 @@ Notes:
   - Supports both MySQL and SQLite (auto-detected from .env)
         """
     )
+    parser.add_argument('-v', '--version', action='version', version=f'%(prog)s {__version__}')
 
     subparsers = parser.add_subparsers(dest='command', help='Available commands')
 
@@ -510,6 +517,8 @@ Notes:
                            help='Create a new branch')
     add_parser.add_argument('--db', action='store_true',
                            help='Copy database from source project (MySQL/SQLite)')
+    add_parser.add_argument('--key', action='store_true',
+                           help='Generate a new APP_KEY for this worktree')
     add_parser.add_argument('branch', help='Branch name')
     add_parser.add_argument('folder', nargs='?', help='Folder name (optional)')
 
@@ -535,7 +544,7 @@ Notes:
     manager = WorktreeManager()
 
     if args.command == 'add':
-        manager.cmd_add(args.branch, args.folder, args.create_branch, args.db)
+        manager.cmd_add(args.branch, args.folder, args.create_branch, args.db, args.key)
     elif args.command in ('remove', 'rm'):
         manager.cmd_remove(args.folder, args.db)
     elif args.command in ('list', 'ls'):
